@@ -1,0 +1,21 @@
+# Python / Hermes runtime state
+__pycache__/
+*.py[cod]
+*.log
+*.pid
+state/
+.env
+*.jpg
+*.jpeg
+*.png
+
+# Arduino / build artifacts
+build/
+*.bin
+*.elf
+*.map
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
