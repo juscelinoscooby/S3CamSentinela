@@ -1,20 +1,27 @@
 // ============================================================
-// S3CamSentinela - Camera de Seguranca com IA Local (ESP32-S3-CAM)
-// Baseado na arquitetura do DFR1154-ai-camera, adaptado para:
-//   - ESP32-S3-WROOM-1 N16R8 (16MB Flash QIO + 8MB OPI PSRAM)
-//   - Sensor OV2640 (pinagem Freenove / ESP32-S3-EYE)
-//   - IA local de deteccao de pessoas (Espressif ESP-DL PicoDet INT8)
-//   - Deteccao de movimento em grade 16x12 (fundo EMA adaptativo)
-//   - Dashboard Web em Portugues + Stream MJPEG (:81)
-//   - Alertas com foto no Telegram + Gravacao/Timelapse no MicroSD
+// S3CamSentinela v2.0 - Camera de Seguranca com IA Local (ESP32-S3-CAM)
+// Criado por Juscelino (@juscelinoscooby)
+//
+// Recursos V2.0:
+//   - ESP32-S3-WROOM-1 N16R8 (16MB Flash QIO + 8MB OPI PSRAM) + OV2640
+//   - IA local de deteccao de pessoas (Espressif ESP-DL PicoDet INT8 PIE)
+//   - Deteccao de movimento em grade 16x12 + Zona de Deteccao (ROI)
+//   - Modo Armado / Desarmado + Agendamento por Horario (NTP)
+//   - Dashboard Web em Portugues + Stream MJPEG (:81) + Login Basic Auth
+//   - Web OTA (.bin pelo navegador - 2 slots de 6,5 MB no partitions.csv)
+//   - Integracao nativa Home Assistant (MQTT Auto-Discovery zero-deps)
+//   - Acionamento de Hardware (Rele / Buzzer / Refletor / LED em GPIO livre)
+//   - Gravacao de Fotos JPG + Clipes Curtos AVI (MJPEG) + FIFO no MicroSD
+//   - Alertas com foto no Telegram + Integracao Hermes Agent (WhatsApp)
 //
 // Configuracao na Arduino IDE (Ferramentas):
 //   Placa: ESP32S3 Dev Module | PSRAM: OPI PSRAM | Flash: 16MB
-//   Flash Mode: QIO 80MHz | Partition: Huge APP | USB CDC: Disabled
+//   Flash Mode: QIO 80MHz | Partition: Custom (partitions.csv) | USB CDC: Disabled
 // ============================================================
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Update.h>
 #include <time.h>
 #include "esp_camera.h"
 #include "esp_http_server.h"
@@ -26,16 +33,20 @@
 #include "app_config.h"
 #include "vision_ai.h"
 #include "sd_storage.h"
+#include "avi_recorder.h"
 #include "alert_log.h"
 #include "telegram_client.h"
+#include "mqtt_ha.h"
 #include "web_ui.h"
 
 // Instancias globais
 static ConfigStore store;
 static VisionPipeline vision;
 static SdStorage storage;
+static AviRecorder avi;
 static AlertLogger alertLog;
 static TelegramNotifier telegram;
+static HaMqttClient mqtt;
 
 static httpd_handle_t webHttpd = NULL;
 static httpd_handle_t streamHttpd = NULL;
@@ -51,12 +62,24 @@ static VisionResult lastVision;
 static unsigned long lastAlertMs = 0;
 static unsigned long lastTimelapseMs = 0;
 
+// Estado do Rele / Buzzer / Refletor
+static bool relayActiveState = false;
+static unsigned long relayOffAtMs = 0;
+static int configuredRelayPin = -1;
+
+// Estado MQTT
+static unsigned long lastMqttTryMs = 0;
+static unsigned long lastMqttPubMs = 0;
+static volatile bool reqMqttReconnect = false;
+static volatile bool reqMqttPublishNow = false;
+
 // Flags de acoes manuais (executadas na task de visao que tem stack de 16KB)
 static volatile bool reqRunAiNow = false;
 static volatile bool reqTestTelegram = false;
 static volatile bool reqDetectChatId = false;
 static volatile bool reqSaveSdNow = false;
 static volatile bool reqRemountSd = false;
+static volatile bool reqRecordAvi = false;
 
 // ============================================================
 // Utilitarios (JSON escape + URL decode)
@@ -108,6 +131,78 @@ static bool getFormParam(const String &body, const char *key, String &valOut) {
     start = amp + 1;
   }
   return false;
+}
+
+// ============================================================
+// Modo Armado / Agendamento por Horario
+// ============================================================
+
+static bool isInScheduleWindow() {
+  if (!store.cfg.scheduleEnabled) return true;
+  struct tm ti;
+  if (!getLocalTime(&ti, 5)) return true; // se NTP ainda nao sincronizou, mantem ativo
+  int h = ti.tm_hour;
+  int s = store.cfg.schedStartH;
+  int e = store.cfg.schedEndH;
+  if (s == e) return true;
+  if (s < e) return (h >= s && h < e);
+  return (h >= s || h < e); // cruza meia-noite (ex: 22h ate 6h)
+}
+
+static bool isEffectiveArmed() {
+  return store.cfg.armed && isInScheduleWindow();
+}
+
+// ============================================================
+// Acionamento de Hardware (Rele / Buzzer / Refletor / LED)
+// ============================================================
+
+static bool isSafeRelayPin(int pin) {
+  return (pin == 1 || pin == 2 || pin == 41 || pin == 42 || pin == 47 || pin == 48);
+}
+
+static void writeRelayHardware(bool on) {
+  if (!isSafeRelayPin(configuredRelayPin)) return;
+  int lvl = on ? (store.cfg.relayActiveLow ? LOW : HIGH)
+               : (store.cfg.relayActiveLow ? HIGH : LOW);
+  digitalWrite(configuredRelayPin, lvl);
+}
+
+static void setupRelayPin() {
+  if (!store.cfg.relayEnabled || !isSafeRelayPin(store.cfg.relayPin)) {
+    relayActiveState = false;
+    relayOffAtMs = 0;
+    configuredRelayPin = -1;
+    return;
+  }
+  configuredRelayPin = store.cfg.relayPin;
+  pinMode(configuredRelayPin, OUTPUT);
+  relayActiveState = false;
+  relayOffAtMs = 0;
+  writeRelayHardware(false);
+  Serial.printf("[RELE] GPIO %d configurado (ativo=%s)\n",
+                configuredRelayPin, store.cfg.relayActiveLow ? "LOW" : "HIGH");
+}
+
+static bool setRelay(bool on, int pulseSec = 0) {
+  if (!store.cfg.relayEnabled || !isSafeRelayPin(store.cfg.relayPin)) return false;
+  if (configuredRelayPin != store.cfg.relayPin) setupRelayPin();
+  relayActiveState = on;
+  writeRelayHardware(on);
+  if (on && pulseSec > 0) {
+    relayOffAtMs = millis() + (unsigned long)pulseSec * 1000UL;
+  } else {
+    relayOffAtMs = 0;
+  }
+  reqMqttPublishNow = true;
+  return true;
+}
+
+static void tickRelayTimer() {
+  if (relayActiveState && relayOffAtMs > 0 && (long)(millis() - relayOffAtMs) >= 0) {
+    setRelay(false);
+    Serial.println("[RELE] Pulso encerrado (saida desligada).");
+  }
 }
 
 // ============================================================
@@ -184,6 +279,12 @@ static framesize_t mapFrameSize(int idx) {
   return FRAMESIZE_VGA;
 }
 
+static void frameSizeDims(int idx, uint16_t &w, uint16_t &h) {
+  if (idx == 0) { w = 320; h = 240; }
+  else if (idx == 2) { w = 800; h = 600; }
+  else { w = 640; h = 480; }
+}
+
 static bool initCamera() {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -226,7 +327,6 @@ static bool initCamera() {
     Serial.printf("[CAM] Sensor OK! PID=0x%04X\n", s->id.PID);
   }
 
-  // Aquece alguns frames para estabilizar exposicao
   for (int i = 0; i < 4; i++) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (fb) esp_camera_fb_return(fb);
@@ -236,7 +336,77 @@ static bool initCamera() {
 }
 
 // ============================================================
-// Task FreeRTOS de Visao + IA + MicroSD + Telegram (Stack 16 KB)
+// Gravador de Clipe Curto AVI (MJPEG) no MicroSD
+// ============================================================
+
+static String recordAviClip(const char *reason) {
+  if (!storage.ready || !cameraReady || avi.recording) return "";
+
+  storage.enforceRetention("eventos", store.cfg.sdMaxFiles, store.cfg.sdMinFreeMB);
+  uint16_t w = 640, h = 480;
+  frameSizeDims(store.cfg.frameSize, w, h);
+
+  String path = storage.makeFilename("eventos", "clip", "avi");
+  if (!avi.begin(path, w, h, 6)) {
+    Serial.println("[AVI] Falha ao criar arquivo AVI no MicroSD.");
+    return "";
+  }
+
+  int durSec = constrain(store.cfg.aviDurationSec, 3, 15);
+  unsigned long tStart = millis();
+  unsigned long endMs = tStart + (unsigned long)durSec * 1000UL;
+  Serial.printf("[AVI] Gravando clipe %s (%ds, %ux%u)...\n", path.c_str(), durSec, w, h);
+
+  while (millis() < endMs) {
+    size_t len = 0;
+    uint8_t *jpg = grabJpegCopy(len);
+    if (jpg && len > 0) {
+      avi.addFrame(jpg, len);
+      free(jpg);
+    }
+    tickRelayTimer();
+    vTaskDelay(pdMS_TO_TICKS(130));
+  }
+
+  uint32_t elapsed = millis() - tStart;
+  uint32_t frames = avi.finish(elapsed);
+  storage.lastSavedPath = path;
+  storage.savedEvents++;
+  storage.refreshStats();
+
+  String msg = String("Clipe AVI (") + reason + "): " + String(frames) + " frames em " +
+               String(elapsed / 1000.0f, 1) + "s.";
+  Serial.println("[AVI] " + msg + " -> " + path);
+  alertLog.add("AVI", msg, path, storage.ready);
+  return path;
+}
+
+// ============================================================
+// Callback MQTT (Comandos vindos do Home Assistant)
+// ============================================================
+
+static void onMqttCommand(const String &topic, const String &payload) {
+  String p = payload;
+  p.trim();
+  p.toUpperCase();
+  Serial.printf("[MQTT] Comando recebido: %s => %s\n", topic.c_str(), p.c_str());
+
+  if (topic.endsWith("/armed/set")) {
+    bool want = (p == "ON" || p == "1" || p == "TRUE");
+    store.cfg.armed = want;
+    store.save();
+    alertLog.add("MQTT", String("Home Assistant alterou modo para ") + (want ? "ARMADO." : "DESARMADO."), "", storage.ready);
+    reqMqttPublishNow = true;
+  } else if (topic.endsWith("/relay/set")) {
+    bool want = (p == "ON" || p == "1" || p == "TRUE");
+    if (setRelay(want, 0)) {
+      alertLog.add("MQTT", String("Home Assistant ") + (want ? "ligou" : "desligou") + " a saida rele.", "", storage.ready);
+    }
+  }
+}
+
+// ============================================================
+// Task FreeRTOS de Visao + IA + MicroSD + AVI + Telegram (Stack 16 KB)
 // ============================================================
 
 static void visionTask(void *param) {
@@ -245,6 +415,7 @@ static void visionTask(void *param) {
 
   while (true) {
     unsigned long now = millis();
+    tickRelayTimer();
 
     // 1) Acao manual: Detectar Chat ID via getUpdates
     if (reqDetectChatId) {
@@ -262,7 +433,7 @@ static void visionTask(void *param) {
       size_t jpgLen = 0;
       uint8_t *jpg = grabJpegCopy(jpgLen);
       if (jpg && jpgLen > 0) {
-        String cap = "Teste S3-CAM Sentinela OK! IP: " +
+        String cap = "Teste S3-CAM Sentinela v2.0 OK! IP: " +
                      (apModeActive ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
         bool ok = telegram.sendPhoto(store.cfg.tgToken, store.cfg.tgChatId, jpg, jpgLen, cap);
         alertLog.add("TELEGRAM", ok ? "Foto de teste enviada com sucesso." : telegram.lastResult, "", storage.ready);
@@ -287,6 +458,12 @@ static void visionTask(void *param) {
         if (saved.length()) alertLog.add("SD", "Foto manual salva no MicroSD.", saved, storage.ready);
         free(jpg);
       }
+    }
+
+    // 2c) Acao manual: Gravar Clipe AVI
+    if (reqRecordAvi) {
+      reqRecordAvi = false;
+      recordAviClip("manual");
     }
 
     // 3) Timelapse periodico no MicroSD
@@ -319,7 +496,12 @@ static void visionTask(void *param) {
             store.cfg.motionTriggerPct,
             store.cfg.aiEnabled,
             store.cfg.aiOnlyOnMotion,
-            forceAi
+            forceAi,
+            store.cfg.roiEnabled,
+            store.cfg.roiX1,
+            store.cfg.roiY1,
+            store.cfg.roiX2,
+            store.cfg.roiY2
           );
 
           if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -327,30 +509,41 @@ static void visionTask(void *param) {
             xSemaphoreGive(stateMutex);
           }
 
+          bool shouldRecordAviAfter = false;
+
           if (vr.aiRan) {
             int hits = vision.updateConfirmation(vr.personCount > 0);
             if (forceAi || vr.personCount > 0) {
-              Serial.printf("[IA] Pessoas=%d | Melhor=%.0f%% | Mov=%.1f%% | Tempo=%lu ms | Hits=%d\n",
+              Serial.printf("[IA] Pessoas=%d | Melhor=%.0f%% | Mov=%.1f%% | Tempo=%lu ms | Hits=%d | Armado=%d\n",
                             vr.personCount, vr.bestScore * 100.0f, vr.motionPercent,
-                            (unsigned long)vr.inferMs, hits);
+                            (unsigned long)vr.inferMs, hits, isEffectiveArmed() ? 1 : 0);
             }
 
             bool confirmed = (vr.personCount > 0 && hits >= store.cfg.aiConfirmFrames);
             bool cooldownOk = (lastAlertMs == 0 || (now - lastAlertMs >= (unsigned long)store.cfg.alertCooldownSec * 1000UL));
 
-            if (confirmed && cooldownOk) {
+            if (confirmed && cooldownOk && isEffectiveArmed()) {
               lastAlertMs = now;
               String savedPath = "";
 
-              // Salva foto do evento no MicroSD (com rotacao automatica FIFO)
+              // Salva foto do evento no MicroSD (com rotacao FIFO)
               if (storage.ready && store.cfg.sdSaveEvents) {
                 savedPath = storage.saveJpeg("eventos", "pessoa", jpg, jpgLen, store.cfg.sdMaxFiles, store.cfg.sdMinFreeMB);
+              }
+
+              // Dispara pulso no Rele / Buzzer / Refletor (se habilitado)
+              if (store.cfg.relayEnabled) {
+                if (setRelay(true, store.cfg.relayPulseSec)) {
+                  alertLog.add("RELE", "Saida GPIO " + String(store.cfg.relayPin) + " acionada por " +
+                               String(store.cfg.relayPulseSec) + "s.", savedPath, storage.ready);
+                }
               }
 
               String detMsg = "Pessoas: " + String(vr.personCount) +
                               " | Confianca: " + String((int)(vr.bestScore * 100)) + "%" +
                               " | Movimento: " + String(vr.motionPercent, 1) + "%";
               alertLog.add("PESSOA", detMsg, savedPath, storage.ready);
+              reqMqttPublishNow = true;
 
               // Envia alerta no Telegram (se ativado)
               if (store.cfg.tgEnabled && !apModeActive) {
@@ -358,10 +551,18 @@ static void visionTask(void *param) {
                 bool ok = telegram.sendPhoto(store.cfg.tgToken, store.cfg.tgChatId, jpg, jpgLen, cap);
                 alertLog.add("TELEGRAM", ok ? "Alerta com foto enviado." : telegram.lastResult, savedPath, storage.ready);
               }
+
+              if (store.cfg.aviEnabled && storage.ready) {
+                shouldRecordAviAfter = true;
+              }
             }
           }
 
           free(jpg);
+
+          if (shouldRecordAviAfter) {
+            recordAviClip("pessoa");
+          }
         }
       }
     }
@@ -403,12 +604,27 @@ static esp_err_t statusHandler(httpd_req_t *req) {
     xSemaphoreGive(stateMutex);
   }
 
+  bool effArmed = isEffectiveArmed();
   String ip = apModeActive ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   String json = "{";
+  json += "\"version\":\"2.0.0\",";
   json += "\"ip\":\"" + ip + "\",";
   json += "\"now\":\"" + jsonEscape(alertLog.currentDateTime()) + "\",";
   json += "\"apMode\":" + String(apModeActive ? "true" : "false") + ",";
   json += "\"streamKey\":\"" + streamKey + "\",";
+  json += "\"armed\":" + String(store.cfg.armed ? "true" : "false") + ",";
+  json += "\"scheduleEnabled\":" + String(store.cfg.scheduleEnabled ? "true" : "false") + ",";
+  json += "\"effectiveArmed\":" + String(effArmed ? "true" : "false") + ",";
+  json += "\"roiEnabled\":" + String(store.cfg.roiEnabled ? "true" : "false") + ",";
+  json += "\"roiX1\":" + String(store.cfg.roiX1, 3) + ",";
+  json += "\"roiY1\":" + String(store.cfg.roiY1, 3) + ",";
+  json += "\"roiX2\":" + String(store.cfg.roiX2, 3) + ",";
+  json += "\"roiY2\":" + String(store.cfg.roiY2, 3) + ",";
+  json += "\"relayEnabled\":" + String(store.cfg.relayEnabled ? "true" : "false") + ",";
+  json += "\"relayOn\":" + String(relayActiveState ? "true" : "false") + ",";
+  json += "\"aviRecording\":" + String(avi.recording ? "true" : "false") + ",";
+  json += "\"mqttConnected\":" + String(mqtt.isConnected() ? "true" : "false") + ",";
+  json += "\"mqttStatus\":\"" + jsonEscape(mqtt.lastStatus) + "\",";
   json += "\"aiReady\":" + String(vision.isAiReady() ? "true" : "false") + ",";
   json += "\"motion\":" + String(snap.motionDetected ? "true" : "false") + ",";
   json += "\"motionPct\":" + String(snap.motionPercent, 1) + ",";
@@ -453,9 +669,27 @@ static esp_err_t getConfigHandler(httpd_req_t *req) {
   json += "\"webUser\":\"" + jsonEscape(c.webUser) + "\",";
   json += "\"wifiSsid\":\"" + jsonEscape(c.wifiSsid) + "\",";
   json += "\"tzOffsetH\":" + String(c.tzOffsetH) + ",";
+  json += "\"armed\":" + String(c.armed ? "true" : "false") + ",";
+  json += "\"scheduleEnabled\":" + String(c.scheduleEnabled ? "true" : "false") + ",";
+  json += "\"schedStartH\":" + String(c.schedStartH) + ",";
+  json += "\"schedEndH\":" + String(c.schedEndH) + ",";
+  json += "\"roiEnabled\":" + String(c.roiEnabled ? "true" : "false") + ",";
+  json += "\"roiX1\":" + String(c.roiX1, 3) + ",";
+  json += "\"roiY1\":" + String(c.roiY1, 3) + ",";
+  json += "\"roiX2\":" + String(c.roiX2, 3) + ",";
+  json += "\"roiY2\":" + String(c.roiY2, 3) + ",";
   json += "\"tgEnabled\":" + String(c.tgEnabled ? "true" : "false") + ",";
   json += "\"tgToken\":\"" + jsonEscape(c.tgToken) + "\",";
   json += "\"tgChatId\":\"" + jsonEscape(c.tgChatId) + "\",";
+  json += "\"mqttEnabled\":" + String(c.mqttEnabled ? "true" : "false") + ",";
+  json += "\"mqttHost\":\"" + jsonEscape(c.mqttHost) + "\",";
+  json += "\"mqttPort\":" + String(c.mqttPort) + ",";
+  json += "\"mqttUser\":\"" + jsonEscape(c.mqttUser) + "\",";
+  json += "\"mqttPrefix\":\"" + jsonEscape(c.mqttPrefix) + "\",";
+  json += "\"relayEnabled\":" + String(c.relayEnabled ? "true" : "false") + ",";
+  json += "\"relayPin\":" + String(c.relayPin) + ",";
+  json += "\"relayActiveLow\":" + String(c.relayActiveLow ? "true" : "false") + ",";
+  json += "\"relayPulseSec\":" + String(c.relayPulseSec) + ",";
   json += "\"motionEnabled\":" + String(c.motionEnabled ? "true" : "false") + ",";
   json += "\"motionThreshold\":" + String(c.motionThreshold) + ",";
   json += "\"motionTriggerPct\":" + String(c.motionTriggerPct, 1) + ",";
@@ -469,6 +703,8 @@ static esp_err_t getConfigHandler(httpd_req_t *req) {
   json += "\"sdMinFreeMB\":" + String(c.sdMinFreeMB) + ",";
   json += "\"timelapseEnabled\":" + String(c.timelapseEnabled ? "true" : "false") + ",";
   json += "\"timelapseIntervalS\":" + String(c.timelapseIntervalS) + ",";
+  json += "\"aviEnabled\":" + String(c.aviEnabled ? "true" : "false") + ",";
+  json += "\"aviDurationSec\":" + String(c.aviDurationSec) + ",";
   json += "\"frameSize\":" + String(c.frameSize) + ",";
   json += "\"vflip\":" + String(c.vflip) + ",";
   json += "\"hmirror\":" + String(c.hmirror);
@@ -481,7 +717,7 @@ static esp_err_t getConfigHandler(httpd_req_t *req) {
 static esp_err_t postConfigHandler(httpd_req_t *req) {
   if (!checkAuth(req)) return ESP_OK;
   int totalLen = req->content_len;
-  if (totalLen <= 0 || totalLen > 2048) {
+  if (totalLen <= 0 || totalLen > 4096) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body invalido");
     return ESP_FAIL;
   }
@@ -507,6 +743,9 @@ static esp_err_t postConfigHandler(httpd_req_t *req) {
 
   String v;
   bool wifiChanged = false;
+  bool mqttChanged = false;
+  bool relayChanged = false;
+
   if (getFormParam(body, "webAuthEnabled", v)) store.cfg.webAuthEnabled = (v == "1");
   if (getFormParam(body, "webUser", v) && v.length() > 0) store.cfg.webUser = v;
   if (getFormParam(body, "webPass", v) && v.length() > 0) store.cfg.webPass = v;
@@ -525,9 +764,37 @@ static esp_err_t postConfigHandler(httpd_req_t *req) {
       configTime(store.cfg.tzOffsetH * 3600, 0, "pool.ntp.org", "a.st1.ntp.br");
     }
   }
+
+  if (getFormParam(body, "armed", v)) { store.cfg.armed = (v == "1"); reqMqttPublishNow = true; }
+  if (getFormParam(body, "scheduleEnabled", v)) store.cfg.scheduleEnabled = (v == "1");
+  if (getFormParam(body, "schedStartH", v)) store.cfg.schedStartH = constrain(v.toInt(), 0, 23);
+  if (getFormParam(body, "schedEndH", v)) store.cfg.schedEndH = constrain(v.toInt(), 0, 23);
+
+  if (getFormParam(body, "roiEnabled", v)) store.cfg.roiEnabled = (v == "1");
+  if (getFormParam(body, "roiX1", v)) store.cfg.roiX1 = constrain(v.toFloat(), 0.0f, 0.95f);
+  if (getFormParam(body, "roiY1", v)) store.cfg.roiY1 = constrain(v.toFloat(), 0.0f, 0.95f);
+  if (getFormParam(body, "roiX2", v)) store.cfg.roiX2 = constrain(v.toFloat(), 0.05f, 1.0f);
+  if (getFormParam(body, "roiY2", v)) store.cfg.roiY2 = constrain(v.toFloat(), 0.05f, 1.0f);
+
   if (getFormParam(body, "tgEnabled", v)) store.cfg.tgEnabled = (v == "1");
   if (getFormParam(body, "tgToken", v)) store.cfg.tgToken = v;
   if (getFormParam(body, "tgChatId", v)) store.cfg.tgChatId = v;
+
+  if (getFormParam(body, "mqttEnabled", v)) { bool b = (v == "1"); if (b != store.cfg.mqttEnabled) mqttChanged = true; store.cfg.mqttEnabled = b; }
+  if (getFormParam(body, "mqttHost", v)) { if (v != store.cfg.mqttHost) mqttChanged = true; store.cfg.mqttHost = v; }
+  if (getFormParam(body, "mqttPort", v)) { int p = constrain(v.toInt(), 1, 65535); if (p != store.cfg.mqttPort) mqttChanged = true; store.cfg.mqttPort = p; }
+  if (getFormParam(body, "mqttUser", v)) { if (v != store.cfg.mqttUser) mqttChanged = true; store.cfg.mqttUser = v; }
+  if (getFormParam(body, "mqttPass", v) && v.length() > 0) { store.cfg.mqttPass = v; mqttChanged = true; }
+  if (getFormParam(body, "mqttPrefix", v) && v.length() > 0) { if (v != store.cfg.mqttPrefix) mqttChanged = true; store.cfg.mqttPrefix = v; }
+
+  if (getFormParam(body, "relayEnabled", v)) { store.cfg.relayEnabled = (v == "1"); relayChanged = true; }
+  if (getFormParam(body, "relayPin", v)) {
+    int pin = v.toInt();
+    if (isSafeRelayPin(pin)) { store.cfg.relayPin = pin; relayChanged = true; }
+  }
+  if (getFormParam(body, "relayActiveLow", v)) { store.cfg.relayActiveLow = (v == "1"); relayChanged = true; }
+  if (getFormParam(body, "relayPulseSec", v)) store.cfg.relayPulseSec = constrain(v.toInt(), 1, 60);
+
   if (getFormParam(body, "motionEnabled", v)) store.cfg.motionEnabled = (v == "1");
   if (getFormParam(body, "motionThreshold", v)) store.cfg.motionThreshold = constrain(v.toInt(), 10, 60);
   if (getFormParam(body, "motionTriggerPct", v)) store.cfg.motionTriggerPct = constrain(v.toFloat(), 1.0f, 50.0f);
@@ -544,6 +811,8 @@ static esp_err_t postConfigHandler(httpd_req_t *req) {
   if (getFormParam(body, "sdMinFreeMB", v)) store.cfg.sdMinFreeMB = constrain(v.toInt(), 50, 10000);
   if (getFormParam(body, "timelapseEnabled", v)) store.cfg.timelapseEnabled = (v == "1");
   if (getFormParam(body, "timelapseIntervalS", v)) store.cfg.timelapseIntervalS = constrain(v.toInt(), 10, 86400);
+  if (getFormParam(body, "aviEnabled", v)) store.cfg.aviEnabled = (v == "1");
+  if (getFormParam(body, "aviDurationSec", v)) store.cfg.aviDurationSec = constrain(v.toInt(), 3, 15);
   if (getFormParam(body, "frameSize", v)) {
     int fs = constrain(v.toInt(), 0, 2);
     if (fs != store.cfg.frameSize) {
@@ -557,6 +826,8 @@ static esp_err_t postConfigHandler(httpd_req_t *req) {
     }
   }
 
+  if (relayChanged) setupRelayPin();
+  if (mqttChanged) reqMqttReconnect = true;
   store.save();
 
   String reply = wifiChanged
@@ -564,6 +835,115 @@ static esp_err_t postConfigHandler(httpd_req_t *req) {
     : "Configuracoes salvas na NVS e aplicadas!";
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
   return httpd_resp_send(req, reply.c_str(), reply.length());
+}
+
+static esp_err_t armHandler(httpd_req_t *req) {
+  if (!checkAuth(req)) return ESP_OK;
+  char query[64], valStr[16];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+      httpd_query_key_value(query, "val", valStr, sizeof(valStr)) == ESP_OK) {
+    store.cfg.armed = (atoi(valStr) != 0);
+  } else {
+    store.cfg.armed = !store.cfg.armed;
+  }
+  store.save();
+  reqMqttPublishNow = true;
+  String msg = store.cfg.armed ? "Camera ARMADA (alertas ativos)." : "Camera DESARMADA (alertas pausados).";
+  alertLog.add("AGENDA", msg, "", storage.ready);
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+  return httpd_resp_send(req, msg.c_str(), msg.length());
+}
+
+static esp_err_t relayHandler(httpd_req_t *req) {
+  if (!checkAuth(req)) return ESP_OK;
+  if (!store.cfg.relayEnabled) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, "Saida Rele desativada. Ative em Configuracoes > 4. Hardware.", HTTPD_RESP_USE_STRLEN);
+  }
+  char query[64], stStr[16] = "pulse";
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    httpd_query_key_value(query, "state", stStr, sizeof(stStr));
+  }
+  String s(stStr);
+  s.toLowerCase();
+  String msg;
+  if (s == "on" || s == "1") {
+    setRelay(true, 0);
+    msg = "Saida GPIO " + String(store.cfg.relayPin) + " LIGADA.";
+  } else if (s == "off" || s == "0") {
+    setRelay(false, 0);
+    msg = "Saida GPIO " + String(store.cfg.relayPin) + " DESLIGADA.";
+  } else {
+    setRelay(true, store.cfg.relayPulseSec);
+    msg = "Pulso de " + String(store.cfg.relayPulseSec) + "s disparado no GPIO " + String(store.cfg.relayPin) + "!";
+  }
+  alertLog.add("RELE", msg, "", storage.ready);
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+  return httpd_resp_send(req, msg.c_str(), msg.length());
+}
+
+static esp_err_t otaHandler(httpd_req_t *req) {
+  if (!checkAuth(req)) return ESP_OK;
+  int totalLen = req->content_len;
+  if (totalLen <= 1024) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Arquivo .bin invalido.");
+    return ESP_FAIL;
+  }
+
+  Serial.printf("[OTA] Iniciando atualizacao via Web OTA (%d bytes)...\n", totalLen);
+  if (!Update.begin((size_t)totalLen)) {
+    String err = "Falha Update.begin: " + String(Update.errorString());
+    Serial.println("[OTA] " + err);
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_send(req, err.c_str(), err.length());
+    return ESP_FAIL;
+  }
+
+  uint8_t *buf = (uint8_t *)malloc(2048);
+  if (!buf) {
+    Update.abort();
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  int remaining = totalLen;
+  while (remaining > 0) {
+    int toRead = remaining > 2048 ? 2048 : remaining;
+    int r = httpd_req_recv(req, (char *)buf, toRead);
+    if (r <= 0) {
+      if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      free(buf);
+      Update.abort();
+      httpd_resp_send_500(req);
+      return ESP_FAIL;
+    }
+    if (Update.write(buf, r) != (size_t)r) {
+      String err = "Erro de gravacao OTA: " + String(Update.errorString());
+      free(buf);
+      Update.abort();
+      httpd_resp_set_status(req, "500 Internal Server Error");
+      httpd_resp_send(req, err.c_str(), err.length());
+      return ESP_FAIL;
+    }
+    remaining -= r;
+  }
+  free(buf);
+
+  if (!Update.end(true)) {
+    String err = "Erro ao finalizar OTA: " + String(Update.errorString());
+    Serial.println("[OTA] " + err);
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_send(req, err.c_str(), err.length());
+    return ESP_FAIL;
+  }
+
+  Serial.println("[OTA] Firmware atualizado com sucesso! Reiniciando...");
+  alertLog.add("OTA", "Firmware atualizado via Web OTA (" + String(totalLen / 1024) + " KB).", "", storage.ready);
+  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+  httpd_resp_send(req, "Firmware atualizado via OTA! Reiniciando placa em 1 segundo...", HTTPD_RESP_USE_STRLEN);
+  delay(800);
+  ESP.restart();
+  return ESP_OK;
 }
 
 static esp_err_t controlHandler(httpd_req_t *req) {
@@ -605,6 +985,10 @@ static esp_err_t actionHandler(httpd_req_t *req) {
     } else if (strcmp(cmd, "save_sd") == 0) {
       if (!storage.ready) resp = "Nenhum cartao MicroSD detectado na placa.";
       else { reqSaveSdNow = true; resp = "Captura manual no MicroSD solicitada!"; }
+    } else if (strcmp(cmd, "rec_avi") == 0) {
+      if (!storage.ready) resp = "Nenhum cartao MicroSD detectado na placa.";
+      else if (avi.recording) resp = "Ja existe um clipe AVI sendo gravado.";
+      else { reqRecordAvi = true; resp = "Gravando clipe AVI (" + String(store.cfg.aviDurationSec) + "s) no MicroSD..."; }
     }
   }
   httpd_resp_set_type(req, "text/plain; charset=utf-8");
@@ -613,7 +997,7 @@ static esp_err_t actionHandler(httpd_req_t *req) {
 
 static esp_err_t sdListHandler(httpd_req_t *req) {
   if (!checkAuth(req)) return ESP_OK;
-  String json = storage.listFilesJson(30);
+  String json = storage.listFilesJson(40);
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json.c_str(), json.length());
 }
@@ -668,7 +1052,11 @@ static esp_err_t sdFileHandler(httpd_req_t *req) {
     httpd_resp_send_404(req);
     return ESP_FAIL;
   }
-  httpd_resp_set_type(req, "image/jpeg");
+  if (path.endsWith(".avi") || path.endsWith(".AVI")) {
+    httpd_resp_set_type(req, "video/x-msvideo");
+  } else {
+    httpd_resp_set_type(req, "image/jpeg");
+  }
   uint8_t buf[2048];
   while (f.available()) {
     size_t n = f.read(buf, sizeof(buf));
@@ -754,8 +1142,9 @@ static void startServers() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = 80;
   cfg.ctrl_port = 32768;
-  cfg.max_uri_handlers = 18;
-  cfg.stack_size = 6144;
+  cfg.max_uri_handlers = 22;
+  cfg.stack_size = 8192;
+  cfg.recv_wait_timeout = 30;
 
   httpd_uri_t uris[] = {
     { "/",               HTTP_GET,  indexHandler,      NULL },
@@ -763,6 +1152,9 @@ static void startServers() {
     { "/api/status",     HTTP_GET,  statusHandler,     NULL },
     { "/api/config",     HTTP_GET,  getConfigHandler,  NULL },
     { "/api/config",     HTTP_POST, postConfigHandler, NULL },
+    { "/api/arm",        HTTP_POST, armHandler,        NULL },
+    { "/api/relay",      HTTP_POST, relayHandler,      NULL },
+    { "/api/ota",        HTTP_POST, otaHandler,        NULL },
     { "/api/control",    HTTP_GET,  controlHandler,    NULL },
     { "/api/action",     HTTP_POST, actionHandler,     NULL },
     { "/api/sd",         HTTP_GET,  sdListHandler,     NULL },
@@ -795,11 +1187,15 @@ static void startServers() {
 static void printSummary() {
   String ip = apModeActive ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
   Serial.println("\n==========================================");
-  Serial.println("      S3-CAM SENTINELA IA - PRONTO!");
+  Serial.println("   S3-CAM SENTINELA IA v2.0 - PRONTO!");
   Serial.println("==========================================");
   Serial.printf("Camera OV2640 : %s\n", cameraReady ? "OK" : "ERRO");
   Serial.printf("IA PicoDet    : %s (limiar=%.2f)\n", vision.isAiReady() ? "OK" : "ERRO", store.cfg.aiScoreThr);
-  Serial.printf("MicroSD       : %s\n", storage.ready ? "PRONTO" : "Ausente (opcional)");
+  Serial.printf("Modo Armado   : %s (Agenda=%s)\n", store.cfg.armed ? "SIM" : "NAO", store.cfg.scheduleEnabled ? "ON" : "OFF");
+  Serial.printf("Zona ROI      : %s\n", store.cfg.roiEnabled ? "ATIVA" : "Tela inteira");
+  Serial.printf("MicroSD       : %s (AVI=%s)\n", storage.ready ? "PRONTO" : "Ausente", store.cfg.aviEnabled ? "ON" : "OFF");
+  Serial.printf("Saida Rele    : %s (GPIO %d)\n", store.cfg.relayEnabled ? "ATIVA" : "OFF", store.cfg.relayPin);
+  Serial.printf("MQTT HA       : %s\n", store.cfg.mqttEnabled ? store.cfg.mqttHost.c_str() : "OFF");
   Serial.printf("PSRAM livre   : %u bytes | Heap: %u bytes\n", ESP.getFreePsram(), ESP.getFreeHeap());
   if (apModeActive) {
     Serial.printf("Modo AP SSID  : %s | Senha: %s\n", store.cfg.apSsid.c_str(), store.cfg.apPass.c_str());
@@ -809,23 +1205,25 @@ static void printSummary() {
   Serial.printf("Dashboard Web : http://%s/\n", ip.c_str());
   Serial.printf("Login Web     : %s (usuario: %s)\n", store.cfg.webAuthEnabled ? "ATIVO" : "Desativado", store.cfg.webUser.c_str());
   Serial.printf("Stream MJPEG  : http://%s:81/stream\n", ip.c_str());
-  Serial.println("Comandos      : INFO | TEST_AI | SNAP_SD | TEST_TG | RESET_CFG");
+  Serial.println("Comandos      : INFO | TEST_AI | SNAP_SD | REC_AVI | TEST_TG | RESET_CFG");
   Serial.println("==========================================\n");
 }
 
 void setup() {
   Serial.begin(115200);
   delay(400);
-  Serial.println("\nIniciando S3-CAM Sentinela IA...");
+  Serial.println("\nIniciando S3-CAM Sentinela IA v2.0...");
 
   camMutex = xSemaphoreCreateMutex();
   stateMutex = xSemaphoreCreateMutex();
 
   store.load();
   initStreamKey();
+  setupRelayPin();
   cameraReady = initCamera();
   storage.init();
   alertLog.init(storage.ready);
+  mqtt.setCallback(onMqttCommand);
 
   if (cameraReady) {
     vision.init(store.cfg.aiScoreThr);
@@ -846,7 +1244,8 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     apModeActive = false;
     configTime(store.cfg.tzOffsetH * 3600, 0, "pool.ntp.org", "a.st1.ntp.br");
-    alertLog.add("SISTEMA", "Camera iniciada no Wi-Fi " + store.cfg.wifiSsid + " (" + WiFi.localIP().toString() + ").", "", storage.ready);
+    alertLog.add("SISTEMA", "S3CamSentinela v2.0 iniciado no Wi-Fi " + store.cfg.wifiSsid +
+                 " (" + WiFi.localIP().toString() + ").", "", storage.ready);
   } else {
     apModeActive = true;
     Serial.println("[WIFI] Nao conectou; iniciando Access Point de fallback...");
@@ -859,13 +1258,54 @@ void setup() {
 
   startServers();
 
-  // Task de Visao + IA no Core 0 com stack de 16 KB (esp-dl + TLS Telegram)
+  // Task de Visao + IA no Core 0 com stack de 16 KB (esp-dl + TLS Telegram + AVI)
   xTaskCreatePinnedToCore(visionTask, "visionTask", 16384, NULL, 1, NULL, 0);
 
   printSummary();
 }
 
 void loop() {
+  tickRelayTimer();
+
+  // Gerenciamento MQTT Home Assistant (no Core 1, nao bloqueia a IA)
+  if (!apModeActive && WiFi.status() == WL_CONNECTED) {
+    if (reqMqttReconnect) {
+      reqMqttReconnect = false;
+      mqtt.disconnect();
+      lastMqttTryMs = 0;
+    }
+    if (store.cfg.mqttEnabled && store.cfg.mqttHost.length() > 0) {
+      if (!mqtt.isConnected()) {
+        if (lastMqttTryMs == 0 || millis() - lastMqttTryMs >= 15000) {
+          lastMqttTryMs = millis();
+          if (mqtt.connectAndDiscover(store.cfg.mqttHost, store.cfg.mqttPort,
+                                      store.cfg.mqttUser, store.cfg.mqttPass,
+                                      store.cfg.mqttPrefix, WiFi.localIP().toString())) {
+            alertLog.add("MQTT", "Conectado ao Home Assistant (" + store.cfg.mqttHost + ").", "", storage.ready);
+            reqMqttPublishNow = true;
+          }
+        }
+      } else {
+        mqtt.loop();
+        if (reqMqttPublishNow || (millis() - lastMqttPubMs >= 3000)) {
+          reqMqttPublishNow = false;
+          lastMqttPubMs = millis();
+          VisionResult snap;
+          if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            snap = lastVision;
+            xSemaphoreGive(stateMutex);
+          }
+          mqtt.publishState(snap.personCount > 0, snap.motionDetected, snap.personCount,
+                            snap.bestScore, store.cfg.armed, isEffectiveArmed(),
+                            relayActiveState, storage.freeMB);
+        }
+      }
+    } else if (mqtt.isConnected()) {
+      mqtt.disconnect();
+      mqtt.lastStatus = "Desativado";
+    }
+  }
+
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
@@ -876,6 +1316,8 @@ void loop() {
       reqRunAiNow = true;
     } else if (cmd == "SNAP_SD") {
       reqSaveSdNow = true;
+    } else if (cmd == "REC_AVI") {
+      reqRecordAvi = true;
     } else if (cmd == "TEST_TG") {
       reqTestTelegram = true;
     } else if (cmd == "RESET_CFG") {

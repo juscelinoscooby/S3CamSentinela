@@ -77,6 +77,10 @@ public:
     return path.startsWith("/eventos/") || path.startsWith("/timelapse/");
   }
 
+  static bool isMediaFile(const String &n) {
+    return n.endsWith(".jpg") || n.endsWith(".JPG") || n.endsWith(".avi") || n.endsWith(".AVI");
+  }
+
   bool deleteFile(const String &path) {
     if (!ready || !isValidManagedPath(path)) return false;
     bool ok = SD_MMC.remove(path.c_str());
@@ -99,7 +103,7 @@ public:
     while (f) {
       if (!f.isDirectory()) {
         String n = String(f.name());
-        if (n.endsWith(".jpg") || n.endsWith(".JPG")) {
+        if (isMediaFile(n)) {
           names.push_back(n.startsWith("/") ? n : (dirPath + "/" + n));
         }
       }
@@ -129,7 +133,7 @@ public:
     while (f) {
       if (!f.isDirectory()) {
         String n = String(f.name());
-        if (n.endsWith(".jpg") || n.endsWith(".JPG")) {
+        if (isMediaFile(n)) {
           files.push_back(n.startsWith("/") ? n : (dirPath + "/" + n));
         }
       }
@@ -159,16 +163,16 @@ public:
     return deleted;
   }
 
-  String makeFilename(const char *folder, const char *prefix) {
+  String makeFilename(const char *folder, const char *prefix, const char *ext = "jpg") {
     struct tm timeinfo;
     char buf[64];
     if (getLocalTime(&timeinfo, 10)) {
-      snprintf(buf, sizeof(buf), "/%s/%s_%04d%02d%02d_%02d%02d%02d.jpg",
+      snprintf(buf, sizeof(buf), "/%s/%s_%04d%02d%02d_%02d%02d%02d.%s",
                folder, prefix,
                timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-               timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+               timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, ext);
     } else {
-      snprintf(buf, sizeof(buf), "/%s/%s_%08lu.jpg", folder, prefix, (unsigned long)(millis() / 1000));
+      snprintf(buf, sizeof(buf), "/%s/%s_%08lu.%s", folder, prefix, (unsigned long)(millis() / 1000), ext);
     }
     return String(buf);
   }
@@ -212,7 +216,7 @@ public:
       while (file) {
         if (!file.isDirectory()) {
           String fname = String(file.name());
-          if (fname.endsWith(".jpg") || fname.endsWith(".JPG")) {
+          if (isMediaFile(fname)) {
             String fullPath = fname.startsWith("/") ? fname : (String(dirs[d]) + "/" + fname);
             all.push_back({ fullPath, (size_t)file.size() });
           }

@@ -151,10 +151,13 @@ public:
 
   bool isAiReady() const { return aiReady; }
 
-  // Executa decodificacao JPEG -> Movimento (Estagio 1) -> IA Pessoa (Estagio 2)
+  // Executa decodificacao JPEG -> Movimento (Estagio 1) -> IA Pessoa (Estagio 2) com suporte a ROI
   VisionResult analyzeJpeg(const uint8_t *jpgData, size_t jpgLen,
                            bool runMotion, int motionThr, float motionPctThr,
-                           bool runAi, bool aiOnlyOnMotion, bool forceAi) {
+                           bool runAi, bool aiOnlyOnMotion, bool forceAi,
+                           bool roiEnabled = false,
+                           float roiX1 = 0.0f, float roiY1 = 0.0f,
+                           float roiX2 = 1.0f, float roiY2 = 1.0f) {
     VisionResult res;
     if (!jpgData || jpgLen == 0) return res;
 
@@ -167,9 +170,9 @@ public:
     res.imgWidth = rgb.width;
     res.imgHeight = rgb.height;
 
-    // Estagio 1: Deteccao de movimento em grade 16x12 com fundo EMA
+    // Estagio 1: Deteccao de movimento em grade 16x12 com fundo EMA (respeitando ROI)
     if (runMotion) {
-      computeMotion(rgb, motionThr, motionPctThr, res);
+      computeMotion(rgb, motionThr, motionPctThr, res, roiEnabled, roiX1, roiY1, roiX2, roiY2);
     }
 
     // Estagio 2: IA de pessoas (PicoDet INT8)
@@ -179,11 +182,18 @@ public:
       auto &dets = detector->run(rgb);
       res.inferMs = millis() - t0;
       res.aiRan = true;
-      if (forceAi) detector->debugPrintOutputs();
 
       for (auto &d : dets) {
         if (d.box.size() >= 4) {
           d.limit_box(rgb.width, rgb.height);
+          // Se ROI estiver ativa, filtra deteccoes pelo centro da caixa
+          if (roiEnabled) {
+            float cx = (float)(d.box[0] + d.box[2]) / (2.0f * (float)rgb.width);
+            float cy = (float)(d.box[1] + d.box[3]) / (2.0f * (float)rgb.height);
+            if (cx < roiX1 || cx > roiX2 || cy < roiY1 || cy > roiY2) {
+              continue;
+            }
+          }
           PersonBox pb;
           pb.x1 = d.box[0];
           pb.y1 = d.box[1];
@@ -224,7 +234,8 @@ private:
   int bgWarmupFrames = 0;
   int confirmCounter = 0;
 
-  void computeMotion(const dl::image::img_t &rgb, int pixelThr, float pctThr, VisionResult &res) {
+  void computeMotion(const dl::image::img_t &rgb, int pixelThr, float pctThr, VisionResult &res,
+                     bool roiEnabled, float roiX1, float roiY1, float roiX2, float roiY2) {
     const uint8_t *px = (const uint8_t *)rgb.data;
     const int w = rgb.width;
     const int h = rgb.height;
@@ -232,7 +243,6 @@ private:
     const int cellH = h / GRID_H;
     if (cellW <= 0 || cellH <= 0) return;
 
-    // Amostragem rapida (pula 4 em 4 pixels dentro de cada bloco)
     const int step = 4;
     uint8_t curGrid[GRID_N];
     uint32_t totalLuma = 0;
@@ -249,7 +259,6 @@ private:
           const uint8_t *row = px + (y * w * 3);
           for (int x = x0; x < x1; x += step) {
             int idx = x * 3;
-            // Luminancia aproximada: (R*77 + G*150 + B*29) >> 8
             sum += (uint32_t)(row[idx] * 77 + row[idx + 1] * 150 + row[idx + 2] * 29) >> 8;
             cnt++;
           }
@@ -272,26 +281,35 @@ private:
     }
 
     int changedBlocks = 0;
-    for (int i = 0; i < GRID_N; i++) {
-      float diff = fabsf((float)curGrid[i] - bgModel[i]);
-      bool active = (diff >= (float)pixelThr);
-      if (active) changedBlocks++;
-      // Atualiza fundo EMA mais devagar onde ha movimento (evita "absorver" pessoa parada rapido)
-      float alpha = active ? 0.985f : 0.92f;
-      bgModel[i] = alpha * bgModel[i] + (1.0f - alpha) * (float)curGrid[i];
+    int activeCells = 0;
+    for (int gy = 0; gy < GRID_H; gy++) {
+      float cy = ((float)gy + 0.5f) / (float)GRID_H;
+      for (int gx = 0; gx < GRID_W; gx++) {
+        int i = gy * GRID_W + gx;
+        float cx = ((float)gx + 0.5f) / (float)GRID_W;
+        bool inRoi = !roiEnabled || (cx >= roiX1 && cx <= roiX2 && cy >= roiY1 && cy <= roiY2);
+
+        float diff = fabsf((float)curGrid[i] - bgModel[i]);
+        bool active = (diff >= (float)pixelThr);
+        if (inRoi) {
+          activeCells++;
+          if (active) changedBlocks++;
+        }
+        float alpha = active ? 0.985f : 0.92f;
+        bgModel[i] = alpha * bgModel[i] + (1.0f - alpha) * (float)curGrid[i];
+      }
     }
 
-    if (bgWarmupFrames < 4) {
+    if (bgWarmupFrames < 4 || activeCells == 0) {
       bgWarmupFrames++;
       res.motionDetected = false;
       res.motionPercent = 0.0f;
       return;
     }
 
-    float pct = (100.0f * (float)changedBlocks) / (float)GRID_N;
+    float pct = (100.0f * (float)changedBlocks) / (float)activeCells;
     res.motionPercent = pct;
 
-    // Rejeita variacao global brusca de luz (> 65% da tela mudou ao mesmo tempo)
     if (pct >= pctThr && pct <= 65.0f) {
       res.motionDetected = true;
     } else {

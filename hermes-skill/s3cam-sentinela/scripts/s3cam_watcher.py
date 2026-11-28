@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Vigia Proativo S3CamSentinela -> Hermes Agent (WhatsApp / Telegram).
+Vigia Proativo v2.0 S3CamSentinela -> Hermes Agent (WhatsApp / Telegram).
 
-Monitora http://<host>/api/status em segundo plano.
+Monitora http://<host>/api/status em segundo plano respeitando o Modo Armado + Agenda.
 Quando a IA PicoDet da ESP32-S3-CAM confirma uma pessoa:
   1. Baixa a foto JPEG atual (/capture)
-  2. (Opcional: --describe) Pede ao Hermes para descrever a cena visualmente
-  3. Envia alerta + foto via `hermes send -t <target>` (WhatsApp / Telegram)
+  2. (Opcional: --describe / --faces-dir) Usa a visao do Hermes para descrever a cena
+     e diferenciar pessoa CONHECIDA (fotos em --faces-dir) vs DESCONHECIDA
+  3. (Opcional: --ignore-known) Silencia o alerta se reconhecer pessoa conhecida
+  4. Envia alerta + foto via `hermes send -t <target>`
 """
 
 import argparse
@@ -25,6 +27,7 @@ LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
 HERMES_EXE = os.path.join(LOCALAPPDATA, "hermes", "bin", "hermes.exe")
 IMG_DIR = os.path.join(LOCALAPPDATA, "hermes", "images", "s3cam_alerts")
 STATE_DIR = os.path.join(LOCALAPPDATA, "hermes", "skills", "s3cam-sentinela", "state")
+DEFAULT_FACES_DIR = os.path.join(LOCALAPPDATA, "hermes", "skills", "s3cam-sentinela", "faces")
 PID_FILE = os.path.join(STATE_DIR, "watcher.pid")
 STATE_FILE = os.path.join(STATE_DIR, "watcher_state.json")
 LOG_FILE = os.path.join(STATE_DIR, "watcher.log")
@@ -86,30 +89,70 @@ def capture_alert_photo(base: str) -> str:
     return path
 
 
-def describe_with_hermes(photo_path: str) -> str:
+def list_reference_faces(faces_dir: str | None) -> list[tuple[str, str]]:
+    if not faces_dir or not os.path.isdir(faces_dir):
+        return []
+    refs = []
+    for ext in ("*.jpg", "*.jpeg", "*.png"):
+        for fp in sorted(glob.glob(os.path.join(faces_dir, ext))):
+            name = os.path.splitext(os.path.basename(fp))[0]
+            refs.append((name, os.path.abspath(fp)))
+    return refs[:6]
+
+
+def analyze_with_hermes(photo_path: str, faces_dir: str | None) -> tuple[bool, str, str]:
+    """
+    Retorna (is_known, known_name, description).
+    Se houver fotos de referencia em faces_dir, pede ao Hermes para comparar e classificar
+    CONHECIDO:<nome> vs DESCONHECIDO, alem de descrever a cena em 1 frase curta.
+    """
     if not os.path.exists(HERMES_EXE):
-        return ""
-    prompt = (
-        f"Analise brevemente em 1 frase curta em portugues a imagem de camera de seguranca em {photo_path}. "
-        "Diga apenas o que voce ve (quantas pessoas, o que fazem)."
-    )
+        return False, "", ""
+
+    refs = list_reference_faces(faces_dir)
+    if refs:
+        ref_txt = "; ".join([f"{name} ({fp})" for name, fp in refs])
+        prompt = (
+            f"Compare a foto da camera de seguranca em {photo_path} com as fotos de pessoas conhecidas: {ref_txt}. "
+            "Responda em EXATAMENTE 1 linha no formato:\n"
+            "CONHECIDO: <nome> | <descricao curta em portugues do que esta fazendo>\n"
+            "ou\n"
+            "DESCONHECIDO | <descricao curta em portugues do que voce ve na cena>"
+        )
+    else:
+        prompt = (
+            f"Analise brevemente em 1 frase curta em portugues a foto de camera de seguranca em {photo_path}. "
+            "Diga apenas o que voce ve (quantas pessoas, vestimenta/objetos e o que fazem)."
+        )
+
     try:
         proc = subprocess.run(
             [HERMES_EXE, "-z", prompt],
             capture_output=True,
             text=True,
-            timeout=35,
+            timeout=45,
             encoding="utf-8",
             errors="replace",
         )
         out = (proc.stdout or "").strip()
         if proc.returncode == 0 and out:
-            # Pega a ultima linha util
             lines = [l.strip() for l in out.splitlines() if l.strip()]
-            return lines[-1][:240] if lines else ""
+            ans = lines[-1][:260] if lines else ""
+            upper = ans.upper()
+            if upper.startswith("CONHECIDO:"):
+                rest = ans[len("CONHECIDO:"):].strip()
+                parts = [p.strip() for p in rest.split("|", 1)]
+                name = parts[0]
+                desc = parts[1] if len(parts) > 1 else f"Pessoa conhecida ({name})"
+                return True, name, desc
+            if upper.startswith("DESCONHECIDO"):
+                parts = [p.strip() for p in ans.split("|", 1)]
+                desc = parts[1] if len(parts) > 1 else ans
+                return False, "", desc
+            return False, "", ans
     except Exception as e:
-        log(f"Aviso ao descrever com Hermes: {e}")
-    return ""
+        log(f"Aviso na analise visual Hermes: {e}")
+    return False, "", ""
 
 
 def send_via_hermes(targets: list[str], message: str, photo_path: str, dry_run: bool = False) -> list[dict]:
@@ -143,19 +186,22 @@ def send_via_hermes(targets: list[str], message: str, photo_path: str, dry_run: 
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Vigia proativo S3CamSentinela -> Hermes Agent")
+    p = argparse.ArgumentParser(description="Vigia proativo v2.0 S3CamSentinela -> Hermes Agent")
     p.add_argument("--host", default=os.environ.get("S3CAM_HOST", "192.168.1.100"))
     p.add_argument("--user", default=os.environ.get("S3CAM_USER", "admin"))
     p.add_argument("--password", default=os.environ.get("S3CAM_PASS", "sentinela123"))
-    p.add_argument("--targets", default="whatsapp", help="Destinos separados por virgula (ex: whatsapp,telegram:SEU_CHAT_ID)")
+    p.add_argument("--targets", default="whatsapp", help="Destinos separados por virgula (ex: whatsapp)")
     p.add_argument("--interval", type=float, default=1.5, help="Intervalo de polling em segundos")
     p.add_argument("--min-score", type=float, default=0.72, help="Confianca minima da IA PicoDet (0.30..0.95)")
     p.add_argument("--confirm", type=int, default=2, help="Leituras consecutivas com pessoa antes de alertar")
     p.add_argument("--cooldown", type=int, default=60, help="Intervalo minimo entre alertas em segundos")
-    p.add_argument("--describe", action="store_true", help="Usar Hermes LLM para descrever a foto antes de enviar")
+    p.add_argument("--describe", action="store_true", help="Usar visao do Hermes para descrever a cena")
+    p.add_argument("--faces-dir", default=None, help=f"Pasta com fotos de pessoas conhecidas (ex: {DEFAULT_FACES_DIR})")
+    p.add_argument("--ignore-known", action="store_true", help="Silenciar alerta quando reconhecer pessoa conhecida")
     p.add_argument("--dry-run", action="store_true", help="Simula envio sem disparar mensagem real")
     p.add_argument("--test-once", action="store_true", help="Envia 1 alerta de teste agora e encerra")
     args = p.parse_args()
+
     global AUTH_HEADER
     if args.user:
         tok = base64.b64encode(f"{args.user}:{args.password}".encode("utf-8")).decode("ascii")
@@ -163,6 +209,7 @@ def main() -> None:
 
     base = args.host if args.host.startswith("http") else f"http://{args.host}"
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    use_vision = args.describe or bool(args.faces_dir)
 
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
@@ -172,10 +219,15 @@ def main() -> None:
         photo = capture_alert_photo(base)
         now_str = time.strftime("%H:%M:%S")
         msg = (
-            f"Teste do Vigia S3-CAM Sentinela ({now_str})\n"
+            f"Teste do Vigia S3-CAM Sentinela v2.0 ({now_str})\n"
             f"IA PicoDet: {st.get('personCount', 0)} pessoa(s) ({int(st.get('bestScore', 0)*100)}%) | "
-            f"Movimento: {st.get('motionPct', 0):.1f}% | SD: {st.get('sdStatus', '--')}"
+            f"Armado: {st.get('effectiveArmed', True)} | SD: {st.get('sdStatus', '--')}"
         )
+        if use_vision:
+            known, name, desc = analyze_with_hermes(photo, args.faces_dir)
+            if desc:
+                tag = f"CONHECIDO ({name})" if known else "Cena"
+                msg += f"\nVisao Hermes [{tag}]: {desc}"
         res = send_via_hermes(targets, msg, photo, dry_run=args.dry_run)
         print(json.dumps({"photo": photo, "results": res}, ensure_ascii=False, indent=2))
         return
@@ -192,15 +244,21 @@ def main() -> None:
         "min_score": args.min_score,
         "confirm": args.confirm,
         "cooldown": args.cooldown,
-        "describe": args.describe,
+        "describe": use_vision,
+        "faces_dir": args.faces_dir,
+        "ignore_known": args.ignore_known,
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "alerts_sent": 0,
+        "suppressed_known": 0,
         "last_alert_at": None,
         "last_photo": None,
         "last_error": None,
     }
     save_state(state)
-    log(f"Vigia iniciado (PID={os.getpid()}) | camera={base} | targets={targets} | min_score={args.min_score} | cooldown={args.cooldown}s")
+    log(
+        f"Vigia v2.0 iniciado (PID={os.getpid()}) | camera={base} | targets={targets} | "
+        f"min_score={args.min_score} | cooldown={args.cooldown}s | vision={use_vision}"
+    )
 
     hits = 0
     last_alert_ts = 0.0
@@ -210,6 +268,13 @@ def main() -> None:
             try:
                 st = json.loads(http_get(f"{base}/api/status", timeout=5.0).decode("utf-8", errors="replace"))
                 state["last_error"] = None
+
+                # Respeita Modo Armado + Agendamento por Horario da ESP32-S3-CAM
+                if not st.get("effectiveArmed", True):
+                    hits = 0
+                    time.sleep(args.interval)
+                    continue
+
                 pcount = int(st.get("personCount", 0))
                 score = float(st.get("bestScore", 0.0))
                 motion_pct = float(st.get("motionPct", 0.0))
@@ -229,10 +294,19 @@ def main() -> None:
                         f"Alerta S3-CAM Sentinela ({now_str})\n"
                         f"Pessoa detectada pela IA: {pcount} ({int(score * 100)}%) | Movimento: {motion_pct:.1f}%"
                     )
-                    if args.describe:
-                        desc = describe_with_hermes(photo)
+
+                    if use_vision:
+                        is_known, name, desc = analyze_with_hermes(photo, args.faces_dir)
+                        if is_known and args.ignore_known:
+                            state["suppressed_known"] += 1
+                            state["last_photo"] = photo
+                            save_state(state)
+                            log(f"Alerta silenciado: pessoa conhecida identificada ({name}) - {desc}")
+                            time.sleep(args.interval)
+                            continue
                         if desc:
-                            msg += f"\nVisao Hermes: {desc}"
+                            prefix = f"Conhecido ({name})" if is_known else "Visao Hermes"
+                            msg += f"\n{prefix}: {desc}"
 
                     results = send_via_hermes(targets, msg, photo, dry_run=args.dry_run)
                     state["alerts_sent"] += 1

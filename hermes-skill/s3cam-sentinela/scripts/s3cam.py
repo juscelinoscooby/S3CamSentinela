@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CLI cliente para a camera S3CamSentinela (ESP32-S3-CAM + IA PicoDet).
+CLI cliente v2.0 para a camera S3CamSentinela (ESP32-S3-CAM + IA PicoDet).
 Usa apenas biblioteca padrao do Python (zero dependencias externas).
 """
 
@@ -79,6 +79,23 @@ def cmd_action(base: str, action: str, wait_status: bool = False) -> None:
         cmd_status(base)
 
 
+def cmd_arm(base: str, armed: bool) -> None:
+    val = 1 if armed else 0
+    res = http_post(f"{base}/api/arm?val={val}")
+    print(res.decode("utf-8", errors="replace"))
+
+
+def cmd_relay(base: str, state: str) -> None:
+    res = http_post(f"{base}/api/relay?state={urllib.parse.quote(state)}")
+    print(res.decode("utf-8", errors="replace"))
+
+
+def cmd_logs(base: str, limit: int) -> None:
+    raw = http_get(f"{base}/api/logs")
+    logs = json.loads(raw.decode("utf-8", errors="replace"))
+    print(json.dumps(logs[:limit], ensure_ascii=False, indent=2))
+
+
 def cmd_config(base: str) -> None:
     raw = http_get(f"{base}/api/config")
     cfg = json.loads(raw.decode("utf-8", errors="replace"))
@@ -88,7 +105,6 @@ def cmd_config(base: str) -> None:
 
 
 def cmd_set(base: str, pairs: list[str]) -> None:
-    # Le config atual para preservar checkboxes nao informados
     cur = json.loads(http_get(f"{base}/api/config").decode("utf-8", errors="replace"))
     form: dict[str, str] = {}
     for k, v in cur.items():
@@ -146,7 +162,17 @@ def get_running_watcher_pid() -> int | None:
         return None
 
 
-def cmd_watcher_start(host: str, user: str, password: str, targets: str, cooldown: int, min_score: float, describe: bool) -> None:
+def cmd_watcher_start(
+    host: str,
+    user: str,
+    password: str,
+    targets: str,
+    cooldown: int,
+    min_score: float,
+    describe: bool,
+    faces_dir: str | None,
+    ignore_known: bool,
+) -> None:
     existing = get_running_watcher_pid()
     if existing:
         print(f"Vigia ja esta rodando (PID={existing}). Use watcher-stop antes de reiniciar.")
@@ -164,6 +190,10 @@ def cmd_watcher_start(host: str, user: str, password: str, targets: str, cooldow
     ]
     if describe:
         cmd.append("--describe")
+    if faces_dir:
+        cmd.extend(["--faces-dir", faces_dir])
+    if ignore_known:
+        cmd.append("--ignore-known")
 
     creationflags = 0
     if os.name == "nt":
@@ -214,21 +244,32 @@ def cmd_watcher_status() -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Cliente CLI da S3CamSentinela (ESP32-S3-CAM)")
+    p = argparse.ArgumentParser(description="Cliente CLI v2.0 da S3CamSentinela (ESP32-S3-CAM)")
     p.add_argument("--host", default=DEFAULT_HOST, help=f"IP ou host da camera (padrao: {DEFAULT_HOST})")
     p.add_argument("--user", default=DEFAULT_USER, help="Usuario HTTP Basic Auth")
     p.add_argument("--password", default=DEFAULT_PASS, help="Senha HTTP Basic Auth")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Exibe telemetria em tempo real (IA, movimento, SD, memoria)")
+    sub.add_parser("status", help="Exibe telemetria em tempo real (IA, armado, ROI, MQTT, SD)")
 
     p_snap = sub.add_parser("snapshot", help="Captura foto JPEG da camera")
     p_snap.add_argument("output", nargs="?", default=None, help="Caminho de saida opcional (.jpg)")
 
+    sub.add_parser("arm", help="Arma a camera (ativa alertas, rele e gravacao AVI)")
+    sub.add_parser("disarm", help="Desarma a camera (pausa alertas mantendo video ao vivo)")
+
+    p_rel = sub.add_parser("relay", help="Controla a saida fisica de Rele/Buzzer/Refletor")
+    p_rel.add_argument("state", nargs="?", default="pulse", choices=["on", "off", "pulse"])
+
+    sub.add_parser("rec-avi", help="Grava um clipe curto AVI (MJPEG) no MicroSD")
+
+    p_logs = sub.add_parser("logs", help="Exibe os ultimos registros do log de alertas com data/hora")
+    p_logs.add_argument("--limit", type=int, default=20, help="Quantidade maxima de registros")
+
     sub.add_parser("run-ai", help="Dispara inferencia IA PicoDet agora e retorna status")
     sub.add_parser("save-sd", help="Salva uma foto manual no cartao MicroSD")
     sub.add_parser("remount-sd", help="Tenta montar o cartao MicroSD sem reiniciar")
-    sub.add_parser("list-sd", help="Lista fotos salvas no MicroSD")
+    sub.add_parser("list-sd", help="Lista fotos e clipes AVI salvos no MicroSD")
     sub.add_parser("detect-tg", help="Auto-detecta Chat ID do Telegram via getUpdates")
     sub.add_parser("test-tg", help="Envia foto de teste no Telegram")
     sub.add_parser("config", help="Exibe configuracoes atuais salvas na NVS")
@@ -241,10 +282,12 @@ def main() -> None:
     p_flip.add_argument("value", type=int, choices=[0, 1])
 
     p_ws = sub.add_parser("watcher-start", help="Inicia o vigia proativo em segundo plano")
-    p_ws.add_argument("--targets", default="whatsapp", help="Destinos Hermes (ex: whatsapp ou whatsapp,telegram:SEU_CHAT_ID)")
+    p_ws.add_argument("--targets", default="whatsapp", help="Destinos Hermes (ex: whatsapp)")
     p_ws.add_argument("--cooldown", type=int, default=60, help="Cooldown entre alertas (s)")
     p_ws.add_argument("--min-score", type=float, default=0.72, help="Confianca minima da IA")
-    p_ws.add_argument("--describe", action="store_true", help="Pedir descricao visual ao Hermes antes de enviar")
+    p_ws.add_argument("--describe", action="store_true", help="Analise visual inteligente com Hermes")
+    p_ws.add_argument("--faces-dir", default=None, help="Pasta com fotos de pessoas conhecidas (ex: juscelino.jpg)")
+    p_ws.add_argument("--ignore-known", action="store_true", help="Silenciar alerta quando reconhecer pessoa conhecida")
 
     sub.add_parser("watcher-stop", help="Para o vigia proativo")
     sub.add_parser("watcher-status", help="Exibe status do vigia proativo")
@@ -261,6 +304,16 @@ def main() -> None:
             cmd_status(base)
         elif args.cmd == "snapshot":
             cmd_snapshot(base, args.output)
+        elif args.cmd == "arm":
+            cmd_arm(base, True)
+        elif args.cmd == "disarm":
+            cmd_arm(base, False)
+        elif args.cmd == "relay":
+            cmd_relay(base, args.state)
+        elif args.cmd == "rec-avi":
+            cmd_action(base, "rec_avi")
+        elif args.cmd == "logs":
+            cmd_logs(base, args.limit)
         elif args.cmd == "run-ai":
             cmd_action(base, "run_ai", wait_status=True)
         elif args.cmd == "save-sd":
@@ -280,7 +333,17 @@ def main() -> None:
         elif args.cmd == "flip":
             cmd_flip(base, args.axis, args.value)
         elif args.cmd == "watcher-start":
-            cmd_watcher_start(args.host, args.user, args.password, args.targets, args.cooldown, args.min_score, args.describe)
+            cmd_watcher_start(
+                args.host,
+                args.user,
+                args.password,
+                args.targets,
+                args.cooldown,
+                args.min_score,
+                args.describe,
+                args.faces_dir,
+                args.ignore_known,
+            )
         elif args.cmd == "watcher-stop":
             cmd_watcher_stop()
         elif args.cmd == "watcher-status":
